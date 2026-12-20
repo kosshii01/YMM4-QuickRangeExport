@@ -14,8 +14,8 @@ using YukkuriMovieMaker.Project.Items;
 using YukkuriMovieMaker.Commons;
 using YukkuriMovieMaker.VideoFileWriter;
 
-[assembly: AssemblyVersion("0.2.1.0")]
-[assembly: AssemblyFileVersion("0.2.1.0")]
+[assembly: AssemblyVersion("0.3.0.0")]
+[assembly: AssemblyFileVersion("0.3.0.0")]
 namespace QuickRangeExport;
 
 public sealed class QuickExportPlugin : ICommandPlugin
@@ -68,6 +68,15 @@ internal static class Ui
             var mgr=Type.GetType("System.Windows.EventManager, PresentationCore",true)!;
             mgr.GetMethods().Single(m=>m.Name=="RegisterClassHandler"&&m.GetParameters().Length==4).Invoke(null,new object[]{t,opened,handler,true});
             registered=true;
+            // The native timeline item view uses VM.IsHidden to select its gray brush.
+            // Install loaded handlers so saved markers are styled immediately, too.
+            var loaded=W("System.Windows.FrameworkElement").GetField("LoadedEvent",BindingFlags.Public|BindingFlags.Static|BindingFlags.FlattenHierarchy)!.GetValue(null)!;
+            var loadedHandler=Handler(Type.GetType("System.Windows.RoutedEventHandler, PresentationCore",true)!,ObserveView);
+            var register=mgr.GetMethods().Single(m=>m.Name=="RegisterClassHandler"&&m.GetParameters().Length==4);
+            foreach(var viewName in new[]{"TimelineView","TimelineItemView"}) {
+                var view=Type.GetType("YukkuriMovieMaker.Views."+viewName+", YukkuriMovieMaker",false);
+                if(view!=null)register.Invoke(null,new object[]{view,loaded,loadedHandler,true});
+            }
         } catch(Exception ex) { Log(ex); }
     }
     static void Log(Exception e) {
@@ -80,7 +89,9 @@ internal static class Ui
     static bool IsTimeline(object? target) {
         for(int i=0;target!=null&&i<45;i++) {
             var n=target.GetType().FullName??"";
-            if(n.StartsWith("YukkuriMovieMaker.")&&(n.Contains("TimelineView")||n.Contains("TimelineItemView")||n.Contains("TimelineScaleView"))) return true;
+            if(n.StartsWith("YukkuriMovieMaker.")&&(n.Contains("TimelineView")||n.Contains("TimelineItemView")||n.Contains("TimelineScaleView"))) {
+                ObserveModel(Get(target,"DataContext"));return true;
+            }
             object? next=null;
             try { next=Type.GetType("System.Windows.Media.VisualTreeHelper, PresentationCore",true)!.GetMethod("GetParent")!.Invoke(null,new[]{target}); } catch {}
             target=next??Get(target,"Parent")??Get(target,"TemplatedParent");
@@ -108,8 +119,24 @@ internal static class Ui
                 int action=actions[i];var item=New("System.Windows.Controls.MenuItem");Set(item,"Header",titles[i]);
                 On(item,"Click",(_,__)=>Run(action,Owner(Get(sender,"PlacementTarget"))));list.Add(item);added.Add(item);
             }
+            var colors=New("System.Windows.Controls.MenuItem");Set(colors,"Header","範囲アイテムの色を変更");
+            foreach(var preset in Palette){
+                var entry=New("System.Windows.Controls.MenuItem");Set(entry,"Header",preset.Name);
+                On(entry,"Click",(_,__)=>ChangeColor(preset.Hex,Owner(Get(sender,"PlacementTarget"))));
+                ((IList)Get(colors,"Items")!).Add(entry);
+            }
+            list.Add(colors);added.Add(colors);
             Menus.Add(sender,added.ToArray());
         } catch(Exception ex) {Log(ex);}
+    }
+    static void ChangeColor(string hex,object? owner) {
+        try{
+            var ctx=Find(owner);
+            if(busy||ctx.Status.IsBusy)return;
+            var items=ctx.Timeline.SelectedItems.Where(Marker).ToArray();
+            if(items.Length==0){Msg("範囲アイテムを選択してください。");return;}
+            foreach(var item in items)item.Remark=Tag+"|"+hex;
+        }catch(Exception ex){Log(ex);Msg(ex.GetBaseException().Message);}
     }
     static Context Find(object? preferred) {
         var app=W("System.Windows.Application").GetProperty("Current")!.GetValue(null);
@@ -123,14 +150,185 @@ internal static class Ui
     static void Msg(string message) {
         try { W("System.Windows.MessageBox").GetMethod("Show",new[]{typeof(string),typeof(string)})!.Invoke(null,new object[]{"区間クイック書き出し\n\n"+message,"Quick Range Export"}); }catch(Exception e){Log(e);}
     }
-    static bool Marker(IItem i) => i is TextItem && i.Remark==Tag;
+    static bool Marker(IItem i) => i is TextItem && (i.Remark==Tag || (i.Remark?.StartsWith(Tag+"|",StringComparison.Ordinal)??false));
+    // Keep the real TextItem hidden from the renderer. Only the timeline VM color changes.
+    static readonly ConditionalWeakTable<object,object> Views = new();
+    static readonly ConditionalWeakTable<object,object> ViewModels = new();
+    static readonly ConditionalWeakTable<Timeline,BoundaryGuard> Guards = new();
+    static readonly (string Name,string Hex)[] Palette = {
+        ("緑","#16846D"),("青","#2479CC"),("オレンジ","#C46B20"),
+        ("紫","#8555BB"),("赤","#C34654"),("黄","#A58B22")
+    };
+    static string HexColor(IItem i) {
+        string? r=i.Remark;
+        if(r!=null && r.StartsWith(Tag+"|",StringComparison.Ordinal)) {
+            string v=r[(Tag.Length+1)..];
+            if(v.Length==7&&v[0]=='#'&&uint.TryParse(v[1..],System.Globalization.NumberStyles.HexNumber,null,out _))return v;
+        }
+        return Palette[0].Hex;
+    }
+    static void SetPrivate(object o,string name,object v) =>
+        o.GetType().GetProperty(name,BindingFlags.Instance|BindingFlags.Public|BindingFlags.NonPublic)!.GetSetMethod(true)!.Invoke(o,new[]{v});
+    static void ObserveView(object view,object args) {
+        try {
+            if(!Views.TryGetValue(view,out _)) {
+                Views.Add(view,new object());
+                On(view,"DataContextChanged",(_,__)=>ObserveView(view,view));
+            }
+            ObserveModel(Get(view,"DataContext"));
+        } catch(Exception ex){Log(ex);}
+    }
+    static void ObserveModel(object? vm) {
+        if(vm==null)return;
+        var type=vm.GetType();
+        if(!ViewModels.TryGetValue(vm,out _)) {
+            ViewModels.Add(vm,new object());
+            if(type.FullName=="YukkuriMovieMaker.ViewModels.TimelineItemViewModel" && Get(vm,"Item") is IItem item) {
+                var timeline=type.GetField("timeline",BindingFlags.NonPublic|BindingFlags.Instance)?.GetValue(vm) as Timeline;
+                if(timeline!=null) {
+                    var guard=Watch(timeline);
+                    foreach(var name in new[]{"ResizeHeadCommand","ResizeFootCommand","MoveCommand"}) {
+                        try {
+                            var field=type.GetField("<"+name+">k__BackingField",BindingFlags.Instance|BindingFlags.NonPublic);
+                            if(field?.GetValue(vm) is System.Windows.Input.ICommand cmd)
+                                field.SetValue(vm,new GuardCommand(cmd,guard,name=="MoveCommand"));
+                        } catch(Exception ex){Log(ex);}
+                    }
+                }
+                bool styling=false, wasMarker=false;
+                void Style() {
+                    if(styling)return;
+                    styling=true;
+                    try {
+                        if(Marker(item)&&item.IsHidden) {
+                            wasMarker=true;
+                            var hex=HexColor(item);
+                            var ct=Type.GetType("System.Windows.Media.Color, PresentationCore",true)!;
+                            var c=ct.GetMethod("FromRgb",new[]{typeof(byte),typeof(byte),typeof(byte)})!.Invoke(null,new object[]{
+                                Convert.ToByte(hex.Substring(1,2),16),Convert.ToByte(hex.Substring(3,2),16),Convert.ToByte(hex.Substring(5,2),16)})!;
+                            if(!Equals(Get(vm,"Color"),c))SetPrivate(vm,"Color",c);
+                            if(Get(vm,"IsHidden") is true)SetPrivate(vm,"IsHidden",false);
+                        } else if(wasMarker) {
+                            wasMarker=false;
+                            // Restore native visual settings when this stops being a range.
+                            type.GetMethod("UpdateIsHidden",BindingFlags.Instance|BindingFlags.NonPublic)?.Invoke(vm,null);
+                            type.GetMethod("LoadIItemProperty",BindingFlags.Instance|BindingFlags.NonPublic)?.Invoke(vm,new object[]{"ItemColor"});
+                        }
+                    } catch(Exception ex){Log(ex);} finally {styling=false;}
+                }
+                if(vm is System.ComponentModel.INotifyPropertyChanged npc)
+                    npc.PropertyChanged+=(_,e)=>{if(e.PropertyName is "Color" or "IsHidden")Style();};
+                // Marker metadata can change without the native color value changing.
+                var weakStyle=new WeakReference<Action>(Style);
+                // Keep delegate alive with the VM, not with a removed/recreated view.
+                ViewModels.Remove(vm);ViewModels.Add(vm,(Action)Style);
+                System.ComponentModel.PropertyChangedEventHandler? handler=null;
+                handler=(sender,e)=>{
+                    if(weakStyle.TryGetTarget(out var style)) {
+                        if(e.PropertyName is "Remark" or "IsHidden")style();
+                    } else if(sender is IItem oldItem)oldItem.PropertyChanged-=handler;
+                };
+                item.PropertyChanged+=handler;
+                Style();
+            } else if(type.FullName=="YukkuriMovieMaker.ViewModels.TimelineViewModel") {
+                var timeline=type.GetField("timeline",BindingFlags.NonPublic|BindingFlags.Instance)?.GetValue(vm) as Timeline;
+                if(timeline!=null)Watch(timeline);
+                void Scan() {
+                    if(Get(vm,"Items") is IEnumerable list)foreach(var child in list)ObserveModel(child);
+                }
+                if(vm is System.ComponentModel.INotifyPropertyChanged npc)
+                    npc.PropertyChanged+=(_,e)=>{if(e.PropertyName=="Items")Scan();};
+                Scan();
+            }
+        }
+    }
+    static BoundaryGuard Watch(Timeline t) => Guards.GetValue(t,x=>new BoundaryGuard(x));
+    static int SourceEnd(Timeline t) => (int)Math.Min(int.MaxValue,t.Items.Where(i=>!Marker(i))
+        .Select(i=>(long)i.Frame+i.Length).DefaultIfEmpty(0).Max());
+    sealed class GuardCommand(System.Windows.Input.ICommand inner,BoundaryGuard guard,bool move) : System.Windows.Input.ICommand {
+        public event EventHandler? CanExecuteChanged {add=>inner.CanExecuteChanged+=value;remove=>inner.CanExecuteChanged-=value;}
+        public bool CanExecute(object? p)=>inner.CanExecute(p);
+        public void Execute(object? p) { inner.Execute(p);guard.Clamp(move); }
+    }
+    sealed class BoundaryGuard {
+        readonly Timeline t;
+        readonly SynchronizationContext? sync;
+        readonly HashSet<IItem> watched=new(ReferenceEqualityComparer.Instance);
+        bool pending,clamping,hasMarkers;
+        public BoundaryGuard(Timeline timeline) {
+            t=timeline;sync=SynchronizationContext.Current;
+            t.PropertyChanged+=(_,e)=>{if(e.PropertyName=="Items"){Subscribe();Post();}};
+            Subscribe();Post();
+        }
+        void Subscribe() {
+            var current=new HashSet<IItem>(t.Items,ReferenceEqualityComparer.Instance);
+            foreach(var item in watched.Where(x=>!current.Contains(x)).ToArray()) {
+                item.PropertyChanged-=Changed;watched.Remove(item);
+            }
+            foreach(var item in current)if(watched.Add(item))item.PropertyChanged+=Changed;
+            hasMarkers=t.Items.Any(Marker);
+        }
+        void Changed(object? sender,System.ComponentModel.PropertyChangedEventArgs e) {
+            if(e.PropertyName=="Remark")hasMarkers=t.Items.Any(Marker);
+            if(e.PropertyName is "Frame" or "Length" or "Remark" or "Layer")Post();
+        }
+        void Post() {
+            if(clamping||pending||!hasMarkers)return;
+            if(sync==null)return; // drag/menu still clamps synchronously.
+            pending=true;
+            sync.Post(_=>{pending=false;Clamp(false);},null);
+        }
+        public void Clamp(bool move) {
+            if(clamping||!hasMarkers)return;
+            clamping=true;
+            try {
+                int end=SourceEnd(t);
+                // Keep saved annotations if all content is deleted; export is blocked.
+                if(end<=0)return;
+                bool corrected=false;
+                foreach(var item in t.Items.Where(Marker).ToArray()) {
+                    if(item.Frame>=0 && (long)item.Frame+item.Length<=end)continue;
+                    int len=Math.Clamp(item.Length,1,end);
+                    int frame=Math.Clamp(item.Frame,0,end-1);
+                    if(move||item.Frame>=end)frame=Math.Min(frame,end-len);
+                    len=Math.Min(len,end-frame);
+                    int layer=item.Layer;
+                    bool Fits(int f,int l,int y)=>!t.Items.Any(x=>!ReferenceEquals(x,item)&&x.Layer==y&&x.Frame<(long)f+l&&(long)x.Frame+x.Length>f);
+                    if(!Fits(frame,len,layer)) {
+                        // Find the last free span in this layer; never overlap real items.
+                        bool found=false;
+                        for(int pass=0;pass<=1000&&!found;pass++) {
+                            int y=pass==0?layer:pass-1;
+                            if(pass>0&&y==layer)continue;
+                            int right=end;
+                            foreach(var x in t.Items.Where(x=>!ReferenceEquals(x,item)&&x.Layer==y&&x.Frame<end).OrderByDescending(x=>x.Frame)) {
+                                int left=(int)Math.Min(end,(long)x.Frame+x.Length);
+                                if(right>left) {frame=Math.Max(left,right-len);len=right-frame;layer=y;found=true;break;}
+                                right=Math.Min(right,Math.Max(0,x.Frame));
+                            }
+                            if(!found&&right>0){len=Math.Min(len,right);frame=right-len;layer=y;found=true;}
+                        }
+                        if(!found)continue;
+                    }
+                    // Shorten first so each intermediate state is bounded where possible.
+                    if(item.Length!=len)item.Length=len;
+                    if(item.Frame!=frame)item.Frame=frame;
+                    if(item.Layer!=layer)item.Layer=layer;
+                    corrected=true;
+                }
+                if(corrected)t.RefreshTimelineLengthAndMaxLayer();
+            } catch(Exception ex){Log(ex);}finally{clamping=false;}
+        }
+    }
+
     static string Label(IItem i)=>((TextItem)i).Text;
     internal static async void Run(int action,object? owner=null) {
         try {
             if(action==4) {cancel?.Cancel();return;}
             if(busy){Msg("書き出し中です。");return;}
-            var ctx=Find(owner);var t=ctx.Timeline;
+            var ctx=Find(owner);var t=ctx.Timeline;var bounds=Watch(t);
             if(ctx.Status.IsBusy){Msg("YMM4の処理が終了してから操作してください。");return;}
+            bounds.Clamp(false);
             if(action==0) {
                 int a=t.CurrentFrame;
                 int max=t.Items.Where(i=>!Marker(i)).Select(i=>checked(i.Frame+i.Length)).DefaultIfEmpty(0).Max();
@@ -139,11 +337,12 @@ internal static class Ui
                 int b=(int)Math.Min((long)max,(long)a+10L*t.VideoInfo.FPS);
                 if(b<=a){Msg("範囲を追加できません。");return;}
                 var item=new TextItem();item.SetFPS(t.VideoInfo.FPS);item.Text="出力範囲 "+(t.Items.Count(i=>Marker(i))+1).ToString("D3");
-                item.Remark=Tag;item.IsHidden=true;item.Frame=a;item.Length=b-a;item.Layer=0;
+                item.Remark=Tag+"|"+Palette[0].Hex;item.IsHidden=true;item.Frame=a;item.Length=b-a;item.Layer=0;
                 // First free native layer; prefer below content at this interval.
                 int layer=t.Items.Where(Marker).Select(i=>i.Layer).Distinct().OrderBy(l=>l).FirstOrDefault(l=>!t.Items.Any(i=>i.Layer==l&&i.Frame<b&&i.Frame+i.Length>a),-1);
                 if(layer<0)layer=Math.Min(999,t.MaxLayer+1);
                 if(!t.TryAddItems(new IItem[]{item},a,layer,true))throw new InvalidOperationException("空きレイヤーに追加できません。");
+                bounds.Clamp(false);
                 return;
             }
             var items=(action==2?t.SelectedItems:t.Items).Where(Marker).OrderBy(i=>i.Frame).ThenBy(i=>i.Layer).ToArray();
