@@ -1,14 +1,20 @@
 # YMM4 Quick Range Export
 
-**v0.2.0（試験版・Windows実機動作未確認）**
+**v0.2.1（試験版・Windows実機動作未確認）**
 
 ## ダウンロード
 
 - [インストーラー (.ymme)](https://github.com/kosshii01/YMM4-QuickRangeExport/raw/refs/heads/main/dist/QuickRangeExport.ymme)
-- [ZIP版（インストーラー・DLL・ソース・説明書）](https://github.com/kosshii01/YMM4-QuickRangeExport/raw/refs/heads/main/dist/YMM4-QuickRangeExport-v0.2.0.zip)
+- [ZIP版（インストーラー・DLL・ソース・説明書）](https://github.com/kosshii01/YMM4-QuickRangeExport/raw/refs/heads/main/dist/YMM4-QuickRangeExport-v0.2.1.zip)
 
-YMM4 区間クイック書き出し v0.2.0（試験版）
+YMM4 区間クイック書き出し v0.2.1（試験版）
 対象: ゆっくりMovieMaker4 v4.58.0.0 / .NET 11
+
+■ v0.2.1の変更
+- 標準出力と同様にプレビューを一時停止し、再生スレッドを停止してから出力。
+- 出力成功・失敗・中止後にプレビュースレッドを再起動。
+- 緑帯の発生に対する修正候補。解消はWindows実機で要確認。
+- 緑帯が残る場合、標準とプラグインの同一区間・同じ出力設定で比較し、FFmpegのハードウェアエンコードを一時的にOFFにして試してください。
 
 ■ v0.2.0の変更
 - 右クリックメニューのサブメニューを廃止。3項目を直接表示。
@@ -55,7 +61,7 @@ MP4は再エンコードした編集結果です。原本ASFは別途保管し�
 標準の非表示テキストアイテムを範囲に使用します。
 独自アイテム型や独自色は今回実装していません。
 YMM4内部APIに依存し、アップデート後の動作は保証しません。
-v0.2.0はコンパイル済みですが、Windows実機テストは未実施です。
+v0.2.1はコンパイル済みですが、Windows実機テストは未実施です。
 まずはテスト用の新規プロジェクト、または複製で確認してください。
 右クリックメニューが表示されない場合は設定のショートカットキー一覧で
 「区間書き出し:」を検索してコマンドにキーを割り当ててください。

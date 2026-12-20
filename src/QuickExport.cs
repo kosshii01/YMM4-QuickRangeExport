@@ -14,8 +14,8 @@ using YukkuriMovieMaker.Project.Items;
 using YukkuriMovieMaker.Commons;
 using YukkuriMovieMaker.VideoFileWriter;
 
-[assembly: AssemblyVersion("0.2.0.0")]
-[assembly: AssemblyFileVersion("0.2.0.0")]
+[assembly: AssemblyVersion("0.2.1.0")]
+[assembly: AssemblyFileVersion("0.2.1.0")]
 namespace QuickRangeExport;
 
 public sealed class QuickExportPlugin : ICommandPlugin
@@ -195,10 +195,18 @@ internal static class Ui
         var scene=new Scene(ctx.Timeline,ctx.Scenes,Array.Empty<Guid>());
         var vm=Get(ctx.Window,"DataContext")!;
         var render=vm.GetType().GetMethod("CreateMp4FileAsync",BindingFlags.NonPublic|BindingFlags.Static)??throw new MissingMethodException("YMM4の出力APIが変更されています。");
+        var pause=vm.GetType().GetMethod("PausePreviewAsync",BindingFlags.NonPublic|BindingFlags.Instance, null,Type.EmptyTypes,null)??throw new MissingMethodException("プレビュー停止APIが見つかりません。");
+        var stop=vm.GetType().GetMethod("StopPreviewPlayerThreadAsync",BindingFlags.NonPublic|BindingFlags.Instance, null,Type.EmptyTypes,null)??throw new MissingMethodException("プレビュースレッド停止APIが見つかりません。");
+        var restart=vm.GetType().GetMethod("RestartPreviewPlayerThreadAsync",BindingFlags.NonPublic|BindingFlags.Instance, null,Type.EmptyTypes,null)??throw new MissingMethodException("プレビュー再開APIが見つかりません。");
         var settings=VideoFileWriterSettings.Default;var oldFrom=settings.EncodeFrom;var oldTo=settings.EncodeTo;
         var cts=new CancellationTokenSource();cancel=cts;busy=true;
-        object? win=null;int done=0;string? partial=null; IDisposable? guard=null;
+        object? win=null;int done=0;string? partial=null; IDisposable? guard=null;bool previewStopStarted=false;
         try {
+            // Mirror the native OutputMp4File lifecycle: pause, release preview threads,
+            // and only then create the writer. Restore preview even on failure/cancel.
+            await (Task)pause.Invoke(vm,null)!;
+            previewStopStarted=true;
+            await (Task)stop.Invoke(vm,null)!;
             guard=ctx.Status.Lock(false);
             win=New("System.Windows.Window");Set(win,"Title","区間クイック書き出し");Set(win,"Width",420d);Set(win,"Height",150d);Set(win,"Owner",ctx.Window);
             var stack=New("System.Windows.Controls.StackPanel");var label=New("System.Windows.Controls.TextBlock");Set(label,"Text","書き出し準備中");
@@ -229,10 +237,18 @@ internal static class Ui
         finally {
             settings.EncodeFrom=oldFrom;settings.EncodeTo=oldTo;
             if(partial!=null)try{File.Delete(partial);}catch{}
-            busy=false;cancel=null;
-            try{if(win!=null)Call(win,"Close");}catch{}
-            try{Set(ctx.Window,"IsEnabled",true);}catch{}
-            guard?.Dispose();cts.Dispose();
+            // Release writer-side busy lock before resuming the preview.
+            try { guard?.Dispose(); }
+            finally {
+                try {
+                    if(previewStopStarted) await (Task)restart.Invoke(vm,null)!;
+                } finally {
+                    busy=false;cancel=null;
+                    try{if(win!=null)Call(win,"Close");}catch{}
+                    try{Set(ctx.Window,"IsEnabled",true);}catch{}
+                    cts.Dispose();
+                }
+            }
         }
         Msg($"{done}/{ranges.Length} 件のファイルを保存しました。\n{(single!=null&&done==1?single:dir)}");
     }
