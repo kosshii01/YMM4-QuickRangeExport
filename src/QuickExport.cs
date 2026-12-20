@@ -14,8 +14,8 @@ using YukkuriMovieMaker.Project.Items;
 using YukkuriMovieMaker.Commons;
 using YukkuriMovieMaker.VideoFileWriter;
 
-[assembly: AssemblyVersion("0.3.0.0")]
-[assembly: AssemblyFileVersion("0.3.0.0")]
+[assembly: AssemblyVersion("0.3.1.0")]
+[assembly: AssemblyFileVersion("0.3.1.0")]
 namespace QuickRangeExport;
 
 public sealed class QuickExportPlugin : ICommandPlugin
@@ -68,8 +68,7 @@ internal static class Ui
             var mgr=Type.GetType("System.Windows.EventManager, PresentationCore",true)!;
             mgr.GetMethods().Single(m=>m.Name=="RegisterClassHandler"&&m.GetParameters().Length==4).Invoke(null,new object[]{t,opened,handler,true});
             registered=true;
-            // The native timeline item view uses VM.IsHidden to select its gray brush.
-            // Install loaded handlers so saved markers are styled immediately, too.
+            // Observe native timeline commands and migrate older range markers.
             var loaded=W("System.Windows.FrameworkElement").GetField("LoadedEvent",BindingFlags.Public|BindingFlags.Static|BindingFlags.FlattenHierarchy)!.GetValue(null)!;
             var loadedHandler=Handler(Type.GetType("System.Windows.RoutedEventHandler, PresentationCore",true)!,ObserveView);
             var register=mgr.GetMethods().Single(m=>m.Name=="RegisterClassHandler"&&m.GetParameters().Length==4);
@@ -102,6 +101,10 @@ internal static class Ui
         try {
             var target=Get(sender,"PlacementTarget");
             if(!IsTimeline(target)||Get(sender,"ItemsSource")!=null)return;
+            // Existing projects also migrate when the timeline context menu is first opened,
+            // even if it was created before the plugin registered its Loaded handlers.
+            try { var ctx=Find(Owner(target)); if(!busy&&!ctx.Status.IsBusy)Watch(ctx.Timeline).Clamp(false); }
+            catch(Exception ex){Log(ex);}
             var list=(IList)Get(sender,"Items")!;
             if(Menus.TryGetValue(sender,out var existing) && existing is object[] prior) {
                 // Native context menus can be rebuilt on each opening.
@@ -119,24 +122,8 @@ internal static class Ui
                 int action=actions[i];var item=New("System.Windows.Controls.MenuItem");Set(item,"Header",titles[i]);
                 On(item,"Click",(_,__)=>Run(action,Owner(Get(sender,"PlacementTarget"))));list.Add(item);added.Add(item);
             }
-            var colors=New("System.Windows.Controls.MenuItem");Set(colors,"Header","範囲アイテムの色を変更");
-            foreach(var preset in Palette){
-                var entry=New("System.Windows.Controls.MenuItem");Set(entry,"Header",preset.Name);
-                On(entry,"Click",(_,__)=>ChangeColor(preset.Hex,Owner(Get(sender,"PlacementTarget"))));
-                ((IList)Get(colors,"Items")!).Add(entry);
-            }
-            list.Add(colors);added.Add(colors);
             Menus.Add(sender,added.ToArray());
         } catch(Exception ex) {Log(ex);}
-    }
-    static void ChangeColor(string hex,object? owner) {
-        try{
-            var ctx=Find(owner);
-            if(busy||ctx.Status.IsBusy)return;
-            var items=ctx.Timeline.SelectedItems.Where(Marker).ToArray();
-            if(items.Length==0){Msg("範囲アイテムを選択してください。");return;}
-            foreach(var item in items)item.Remark=Tag+"|"+hex;
-        }catch(Exception ex){Log(ex);Msg(ex.GetBaseException().Message);}
     }
     static Context Find(object? preferred) {
         var app=W("System.Windows.Application").GetProperty("Current")!.GetValue(null);
@@ -151,24 +138,25 @@ internal static class Ui
         try { W("System.Windows.MessageBox").GetMethod("Show",new[]{typeof(string),typeof(string)})!.Invoke(null,new object[]{"区間クイック書き出し\n\n"+message,"Quick Range Export"}); }catch(Exception e){Log(e);}
     }
     static bool Marker(IItem i) => i is TextItem && (i.Remark==Tag || (i.Remark?.StartsWith(Tag+"|",StringComparison.Ordinal)??false));
-    // Keep the real TextItem hidden from the renderer. Only the timeline VM color changes.
+    // A visible native TextItem participates in YMM4's normal item-color settings.
+    // Zero opacity prevents its text from being drawn in the preview or export.
+    const string NativeTag = Tag+"|native";
     static readonly ConditionalWeakTable<object,object> Views = new();
     static readonly ConditionalWeakTable<object,object> ViewModels = new();
     static readonly ConditionalWeakTable<Timeline,BoundaryGuard> Guards = new();
-    static readonly (string Name,string Hex)[] Palette = {
-        ("緑","#16846D"),("青","#2479CC"),("オレンジ","#C46B20"),
-        ("紫","#8555BB"),("赤","#C34654"),("黄","#A58B22")
-    };
-    static string HexColor(IItem i) {
-        string? r=i.Remark;
-        if(r!=null && r.StartsWith(Tag+"|",StringComparison.Ordinal)) {
-            string v=r[(Tag.Length+1)..];
-            if(v.Length==7&&v[0]=='#'&&uint.TryParse(v[1..],System.Globalization.NumberStyles.HexNumber,null,out _))return v;
-        }
-        return Palette[0].Hex;
+    static bool Transparent(TextItem item) =>
+        item.Opacity.AnimationType==AnimationType.なし && item.Opacity.GetFirstValue()==0;
+    static void MakeTransparent(TextItem item) {
+        if(item.Opacity.AnimationType!=AnimationType.なし)item.Opacity.AnimationType=AnimationType.なし;
+        if(item.Opacity.GetFirstValue()!=0)item.Opacity.SetFirstValue(0);
     }
-    static void SetPrivate(object o,string name,object v) =>
-        o.GetType().GetProperty(name,BindingFlags.Instance|BindingFlags.Public|BindingFlags.NonPublic)!.GetSetMethod(true)!.Invoke(o,new[]{v});
+    static void UpgradeMarker(IItem i) {
+        if(i is not TextItem item || !Marker(item) || item.Remark==NativeTag)return;
+        // Set opacity before enabling visibility; never reveal an old marker during migration.
+        MakeTransparent(item);
+        item.Remark=NativeTag;
+        item.IsHidden=false;
+    }
     static void ObserveView(object view,object args) {
         try {
             if(!Views.TryGetValue(view,out _)) {
@@ -195,41 +183,7 @@ internal static class Ui
                         } catch(Exception ex){Log(ex);}
                     }
                 }
-                bool styling=false, wasMarker=false;
-                void Style() {
-                    if(styling)return;
-                    styling=true;
-                    try {
-                        if(Marker(item)&&item.IsHidden) {
-                            wasMarker=true;
-                            var hex=HexColor(item);
-                            var ct=Type.GetType("System.Windows.Media.Color, PresentationCore",true)!;
-                            var c=ct.GetMethod("FromRgb",new[]{typeof(byte),typeof(byte),typeof(byte)})!.Invoke(null,new object[]{
-                                Convert.ToByte(hex.Substring(1,2),16),Convert.ToByte(hex.Substring(3,2),16),Convert.ToByte(hex.Substring(5,2),16)})!;
-                            if(!Equals(Get(vm,"Color"),c))SetPrivate(vm,"Color",c);
-                            if(Get(vm,"IsHidden") is true)SetPrivate(vm,"IsHidden",false);
-                        } else if(wasMarker) {
-                            wasMarker=false;
-                            // Restore native visual settings when this stops being a range.
-                            type.GetMethod("UpdateIsHidden",BindingFlags.Instance|BindingFlags.NonPublic)?.Invoke(vm,null);
-                            type.GetMethod("LoadIItemProperty",BindingFlags.Instance|BindingFlags.NonPublic)?.Invoke(vm,new object[]{"ItemColor"});
-                        }
-                    } catch(Exception ex){Log(ex);} finally {styling=false;}
-                }
-                if(vm is System.ComponentModel.INotifyPropertyChanged npc)
-                    npc.PropertyChanged+=(_,e)=>{if(e.PropertyName is "Color" or "IsHidden")Style();};
-                // Marker metadata can change without the native color value changing.
-                var weakStyle=new WeakReference<Action>(Style);
-                // Keep delegate alive with the VM, not with a removed/recreated view.
-                ViewModels.Remove(vm);ViewModels.Add(vm,(Action)Style);
-                System.ComponentModel.PropertyChangedEventHandler? handler=null;
-                handler=(sender,e)=>{
-                    if(weakStyle.TryGetTarget(out var style)) {
-                        if(e.PropertyName is "Remark" or "IsHidden")style();
-                    } else if(sender is IItem oldItem)oldItem.PropertyChanged-=handler;
-                };
-                item.PropertyChanged+=handler;
-                Style();
+                UpgradeMarker(item);
             } else if(type.FullName=="YukkuriMovieMaker.ViewModels.TimelineViewModel") {
                 var timeline=type.GetField("timeline",BindingFlags.NonPublic|BindingFlags.Instance)?.GetValue(vm) as Timeline;
                 if(timeline!=null)Watch(timeline);
@@ -282,6 +236,7 @@ internal static class Ui
             if(clamping||!hasMarkers)return;
             clamping=true;
             try {
+                foreach(var marker in t.Items.Where(Marker).ToArray())UpgradeMarker(marker);
                 int end=SourceEnd(t);
                 // Keep saved annotations if all content is deleted; export is blocked.
                 if(end<=0)return;
@@ -337,7 +292,8 @@ internal static class Ui
                 int b=(int)Math.Min((long)max,(long)a+10L*t.VideoInfo.FPS);
                 if(b<=a){Msg("範囲を追加できません。");return;}
                 var item=new TextItem();item.SetFPS(t.VideoInfo.FPS);item.Text="出力範囲 "+(t.Items.Count(i=>Marker(i))+1).ToString("D3");
-                item.Remark=Tag+"|"+Palette[0].Hex;item.IsHidden=true;item.Frame=a;item.Length=b-a;item.Layer=0;
+                MakeTransparent(item);
+                item.Remark=NativeTag;item.IsHidden=false;item.Frame=a;item.Length=b-a;item.Layer=0;
                 // First free native layer; prefer below content at this interval.
                 int layer=t.Items.Where(Marker).Select(i=>i.Layer).Distinct().OrderBy(l=>l).FirstOrDefault(l=>!t.Items.Any(i=>i.Layer==l&&i.Frame<b&&i.Frame+i.Length>a),-1);
                 if(layer<0)layer=Math.Min(999,t.MaxLayer+1);
@@ -347,7 +303,9 @@ internal static class Ui
             }
             var items=(action==2?t.SelectedItems:t.Items).Where(Marker).OrderBy(i=>i.Frame).ThenBy(i=>i.Layer).ToArray();
             if(items.Length==0){Msg("出力範囲アイテムがありません。");return;}
-            if(t.Items.Any(i=>Marker(i)&&!i.IsHidden)){Msg("表示状態になっている範囲アイテムがあります。非表示に戻してから出力してください。");return;}
+            if(t.Items.Any(i=>Marker(i)&&!i.IsHidden&&!Transparent((TextItem)i))){
+                Msg("範囲アイテムの不透明度が0%ではありません。描画の混入を防ぐため、不透明度を0%（移動なし）に戻してから出力してください。");return;
+            }
             int end=t.Items.Where(i=>!Marker(i)).Select(i=>i.Frame+i.Length).DefaultIfEmpty(0).Max();
             var ranges=items.Select(i=>new Range(i.Frame,checked(i.Frame+i.Length),Label(i))).ToArray();
             if(ranges.Any(r=>r.Start<0||r.End<=r.Start||r.End>end)){Msg("素材の長さを超える範囲があります。調整してください。");return;}
