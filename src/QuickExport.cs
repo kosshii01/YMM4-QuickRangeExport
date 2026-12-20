@@ -14,16 +14,15 @@ using YukkuriMovieMaker.Project.Items;
 using YukkuriMovieMaker.Commons;
 using YukkuriMovieMaker.VideoFileWriter;
 
-[assembly: AssemblyVersion("0.1.0.0")]
-[assembly: AssemblyFileVersion("0.1.0.0")]
+[assembly: AssemblyVersion("0.2.0.0")]
+[assembly: AssemblyFileVersion("0.2.0.0")]
 namespace QuickRangeExport;
 
 public sealed class QuickExportPlugin : ICommandPlugin
 {
     public string Name => "区間クイック書き出し";
     public IEnumerable<PluginCommandBase> Commands { get; } = new PluginCommandBase[] {
-        new RangeCommand("In","開始位置を設定",0),
-        new RangeCommand("Out","終了位置を設定・範囲追加",1),
+        new RangeCommand("Add","区間クイック書き出しアイテムを追加",0),
         new RangeCommand("Selected","選択した範囲を書き出し",2),
         new RangeCommand("All","全範囲を一括書き出し",3),
         new RangeCommand("Cancel","書き出しを中止",4)
@@ -39,12 +38,10 @@ public sealed class RangeCommand(string key, string title, int action) : PluginC
 internal static class Ui
 {
     const string Tag = "QuickRangeExport:v1";
-    static readonly ConditionalWeakTable<Timeline, Pending> Starts = new();
     static readonly ConditionalWeakTable<object, object> Menus = new();
     static bool registered, busy;
     static CancellationTokenSource? cancel;
     static string? outputFolder;
-    sealed class Pending { public int Frame; }
     sealed record Range(int Start,int End,string Name);
     sealed record Context(object Window, object Model, Timeline Timeline, Scenes Scenes, AsyncAwaitStatus Status);
     static Type W(string n) => Type.GetType(n + ", PresentationFramework", true)!;
@@ -94,24 +91,25 @@ internal static class Ui
         try {
             var target=Get(sender,"PlacementTarget");
             if(!IsTimeline(target)||Get(sender,"ItemsSource")!=null)return;
-            if(Menus.TryGetValue(sender,out var existing)){ UpdateMenu(existing,Owner(target));return;}
-            var parent=Owner(target);
-            var submenu=New("System.Windows.Controls.MenuItem");
-            UpdateMenu(submenu,parent);
-            var list=(IList)Get(submenu,"Items")!;
-            string[] titles={"開始位置を設定（再生ヘッド）","終了位置を設定・範囲追加","選択範囲をMP4に書き出し","全範囲をMP4に一括書き出し","書き出しを中止"};
-            for(int i=0;i<titles.Length;i++) {
-                int action=i;var item=New("System.Windows.Controls.MenuItem");Set(item,"Header",titles[i]);
-                On(item,"Click",(_,__)=>Run(action,Owner(Get(sender,"PlacementTarget"))));list.Add(item);
+            var list=(IList)Get(sender,"Items")!;
+            if(Menus.TryGetValue(sender,out var existing) && existing is object[] prior) {
+                // Native context menus can be rebuilt on each opening.
+                if(prior.All(x=>list.Contains(x))) return;
+                foreach(var x in prior) if(list.Contains(x)) list.Remove(x);
+                Menus.Remove(sender);
             }
-            ((IList)Get(sender,"Items")!).Add(submenu);
-            Menus.Add(sender,submenu);
+            string[] titles={"区間クイック書き出しアイテムを追加","選択範囲をMP4に書き出し","全範囲をMP4に一括書き出し"};
+            int[] actions={0,2,3};
+            var added=new List<object>();
+            if(list.Count>0) {
+                var sep=New("System.Windows.Controls.Separator");list.Add(sep);added.Add(sep);
+            }
+            for(int i=0;i<titles.Length;i++) {
+                int action=actions[i];var item=New("System.Windows.Controls.MenuItem");Set(item,"Header",titles[i]);
+                On(item,"Click",(_,__)=>Run(action,Owner(Get(sender,"PlacementTarget"))));list.Add(item);added.Add(item);
+            }
+            Menus.Add(sender,added.ToArray());
         } catch(Exception ex) {Log(ex);}
-    }
-    static void UpdateMenu(object menu,object? owner) {
-        string name="区間クイック書き出し";
-        try {var ctx=Find(owner);if(Starts.TryGetValue(ctx.Timeline,out var p))name+=" (IN "+Format(p.Frame,ctx.Timeline.VideoInfo.FPS)+")";}catch{}
-        Set(menu,"Header",name);
     }
     static Context Find(object? preferred) {
         var app=W("System.Windows.Application").GetProperty("Current")!.GetValue(null);
@@ -133,20 +131,20 @@ internal static class Ui
             if(busy){Msg("書き出し中です。");return;}
             var ctx=Find(owner);var t=ctx.Timeline;
             if(ctx.Status.IsBusy){Msg("YMM4の処理が終了してから操作してください。");return;}
-            if(action==0){Starts.GetValue(t,_=>new Pending()).Frame=t.CurrentFrame;return;}
-            if(action==1) {
-                if(!Starts.TryGetValue(t,out var start)){Msg("先に開始位置を設定してください。");return;}
-                int a=start.Frame,b=t.CurrentFrame;
-                if(b<=a){Msg("終了位置は開始位置より後にしてください。");return;}
-                int max=t.Items.Where(i=>!Marker(i)).Select(i=>i.Frame+i.Length).DefaultIfEmpty(0).Max();
-                if(b>max){Msg("動画の終端より後に範囲を置くことはできません。");return;}
+            if(action==0) {
+                int a=t.CurrentFrame;
+                int max=t.Items.Where(i=>!Marker(i)).Select(i=>checked(i.Frame+i.Length)).DefaultIfEmpty(0).Max();
+                if(a<0||a>=max){Msg("元の動画・素材がある位置に再生ヘッドを移動してください。");return;}
+                // Initial bar is ten seconds, limited by the underlying timeline.
+                int b=(int)Math.Min((long)max,(long)a+10L*t.VideoInfo.FPS);
+                if(b<=a){Msg("範囲を追加できません。");return;}
                 var item=new TextItem();item.SetFPS(t.VideoInfo.FPS);item.Text="出力範囲 "+(t.Items.Count(i=>Marker(i))+1).ToString("D3");
                 item.Remark=Tag;item.IsHidden=true;item.Frame=a;item.Length=b-a;item.Layer=0;
                 // First free native layer; prefer below content at this interval.
                 int layer=t.Items.Where(Marker).Select(i=>i.Layer).Distinct().OrderBy(l=>l).FirstOrDefault(l=>!t.Items.Any(i=>i.Layer==l&&i.Frame<b&&i.Frame+i.Length>a),-1);
                 if(layer<0)layer=Math.Min(999,t.MaxLayer+1);
                 if(!t.TryAddItems(new IItem[]{item},a,layer,true))throw new InvalidOperationException("空きレイヤーに追加できません。");
-                Starts.Remove(t);return;
+                return;
             }
             var items=(action==2?t.SelectedItems:t.Items).Where(Marker).OrderBy(i=>i.Frame).ThenBy(i=>i.Layer).ToArray();
             if(items.Length==0){Msg("出力範囲アイテムがありません。");return;}
@@ -157,7 +155,22 @@ internal static class Ui
             await Export(ctx,ranges);
         }catch(Exception ex){Log(ex);Msg(ex.GetBaseException().Message);}
     }
-    static string Format(int f,int fps) => TimeSpan.FromSeconds((double)f/fps).ToString(@"hh\:mm\:ss\.fff");
+    static string? SelectFile(Range r) {
+        var dlg=New("Microsoft.Win32.SaveFileDialog");
+        Set(dlg,"Title","選択範囲のMP4ファイルを保存");
+        Set(dlg,"Filter","MP4 動画 (*.mp4)|*.mp4");
+        Set(dlg,"DefaultExt",".mp4");
+        Set(dlg,"AddExtension",true);
+        Set(dlg,"OverwritePrompt",true);
+        Set(dlg,"FileName",Safe(r.Name)+".mp4");
+        if(outputFolder!=null&&Directory.Exists(outputFolder))Set(dlg,"InitialDirectory",outputFolder);
+        if(Call(dlg,"ShowDialog") is not true)return null;
+        string filename=(string)Get(dlg,"FileName")!;
+        if(!Path.GetExtension(filename).Equals(".mp4",StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("ファイルの拡張子は.mp4にしてください。");
+        outputFolder=Path.GetDirectoryName(filename);
+        return filename;
+    }
     static string? SelectFolder() {
         var dlg=New("Microsoft.Win32.OpenFolderDialog");Set(dlg,"Title","区間MP4の保存先");
         if(outputFolder!=null&&Directory.Exists(outputFolder))Set(dlg,"InitialDirectory",outputFolder);
@@ -169,10 +182,16 @@ internal static class Ui
         string file=Path.Combine(dir,stem+".mp4");for(int i=2;File.Exists(file);i++)file=Path.Combine(dir,stem+"_"+i+".mp4");return file;
     }
     static async Task Export(Context ctx,Range[] ranges) {
-        var plugin=PluginLoader.VideoFileWriterPlugins.OrderByDescending(p=>p.GetType().Name=="FFmpegVideoFileWriterPlugin").FirstOrDefault(p=>p.GetFileExtention().TrimStart('.').Equals("mp4",StringComparison.OrdinalIgnoreCase));
-        if(plugin==null)throw new InvalidOperationException("MP4出力プラグインが見つかりません。");
-        if(plugin.NeedDownloadResources())throw new InvalidOperationException("通常の動画出力でMP4出力用リソースを準備してください。");
-        var dir=SelectFolder();if(dir==null)return;
+        var plugin=PluginLoader.VideoFileWriterPlugins.FirstOrDefault(p=>p.GetType().Name=="FFmpegVideoFileWriterPlugin");
+        if(plugin==null)throw new InvalidOperationException("FFmpeg動画出力が見つかりません。");
+        if(!plugin.GetFileExtention().TrimStart('.').Equals("mp4",StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("YMM4の動画出力でFFmpegの「MP4 / H264 + AAC」などのMP4プリセットを選択してください。");
+        if(plugin.NeedDownloadResources())throw new InvalidOperationException("通常の動画出力でFFmpeg出力用リソースを準備してください。");
+        string? single=ranges.Length==1?SelectFile(ranges[0]):null;
+        if(ranges.Length==1&&single==null)return;
+        var dir=single!=null?Path.GetDirectoryName(single):SelectFolder();
+        if(string.IsNullOrWhiteSpace(dir))return;
+        bool overwrite=single!=null&&File.Exists(single);
         var scene=new Scene(ctx.Timeline,ctx.Scenes,Array.Empty<Guid>());
         var vm=Get(ctx.Window,"DataContext")!;
         var render=vm.GetType().GetMethod("CreateMp4FileAsync",BindingFlags.NonPublic|BindingFlags.Static)??throw new MissingMethodException("YMM4の出力APIが変更されています。");
@@ -198,13 +217,13 @@ internal static class Ui
             for(current=0;current<ranges.Length;current++){
                 cts.Token.ThrowIfCancellationRequested();
                 var r=ranges[current];settings.EncodeFrom=r.Start;settings.EncodeTo=r.End;
-                string final=Unique(dir,Safe(r.Name)+"_"+r.Start+"-"+r.End);
+                string final=single??Unique(dir,Safe(r.Name));
                 partial=Path.Combine(dir,".quickrange-"+Guid.NewGuid().ToString("N")+".mp4");
                 Set(label,"Text",$"{current+1}/{ranges.Length}  {r.Name}");Set(bar,"Value",0d);
                 await (Task)render.Invoke(null,new object[]{plugin,partial,scene,progress,cts.Token})!;
                 cts.Token.ThrowIfCancellationRequested();
                 if(!File.Exists(partial)||new FileInfo(partial).Length==0)throw new IOException("MP4が生成されませんでした。");
-                File.Move(partial,final);partial=null;done++;
+                File.Move(partial,final,single!=null&&overwrite);partial=null;done++;
             }
         }catch(OperationCanceledException){ }
         finally {
@@ -215,6 +234,6 @@ internal static class Ui
             try{Set(ctx.Window,"IsEnabled",true);}catch{}
             guard?.Dispose();cts.Dispose();
         }
-        Msg($"{done}/{ranges.Length} 件のファイルを保存しました。\n{dir}");
+        Msg($"{done}/{ranges.Length} 件のファイルを保存しました。\n{(single!=null&&done==1?single:dir)}");
     }
 }
